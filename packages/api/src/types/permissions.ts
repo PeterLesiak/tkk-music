@@ -24,6 +24,7 @@ export interface PermissionSchema {
           roles: 'manage';
      };
      queue: 'view' | 'manage';
+     voting: 'manage';
      scheduling: {
           static: 'view' | 'manage';
           dynamic: 'view' | 'manage';

@@ -18,6 +18,8 @@ const config: PoolConfig = {
   multipleStatements: true,
   user: user,
   database: databaseName,
+  timezone: 'Z',
+  initSql: "SET time_zone = '+00:00'",
 };
 if (password) {
   config.password = password;

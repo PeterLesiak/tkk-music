@@ -20,7 +20,10 @@ export type AuditActionCode =
      | 'queue.complete'
      | 'queue.skip'
      | 'queue.remove'
-     | 'queue.requeue';
+     | 'queue.requeue'
+     | 'voting.settings.update'
+     | 'voting.ballot.submit'
+     | 'voting.poll.close';
 
 export type AuditActorCode = 'user' | 'system' | 'admin';
 

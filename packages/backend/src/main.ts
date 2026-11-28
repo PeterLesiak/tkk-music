@@ -5,6 +5,7 @@ import type { PoolConfig } from 'mariadb';
 import { initialiseDbPool } from './data/db.js';
 import { initialiseIdempotencyStore } from './data/idempotency.js';
 import { startQueueAllocationWorker } from './data/queue.js';
+import { startVotingWorker } from './data/voting.js';
 import { cleanupExpiredLoginAttempts } from './data/users.js';
 
 const PORT = 3000;
@@ -24,6 +25,8 @@ const config: PoolConfig = {
   multipleStatements: true,
   user: user,
   database: databaseName,
+  timezone: 'Z',
+  initSql: "SET time_zone = '+00:00'",
 };
 if (password) {
   config.password = password;
@@ -41,6 +44,7 @@ if (host) {
 initialiseDbPool(config);
 initialiseIdempotencyStore(process.env['REDIS_URL']);
 startQueueAllocationWorker();
+startVotingWorker();
 
 const app = express();
 

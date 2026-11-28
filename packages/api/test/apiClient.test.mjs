@@ -286,6 +286,61 @@ test('maps song and queue cursor filters and validates playable audio metadata',
      assert.equal(songs.items[0].audioFiles[0].fileSizeBytes, 4_800_000);
 });
 
+test('maps voting routes, validates ordered ballots, and parses poll/settings responses', async () => {
+     const songPublicId = 'c'.repeat(32);
+     const calls = [];
+     const client = createApiClient({
+          baseUrl: 'https://music.test',
+          logger,
+          tokens: { getRefreshToken: () => 'refresh-token', setTokens() { } },
+          fetch: async (url, init) => {
+               if (url.endsWith('/auth/refresh')) return jsonResponse(tokens(1));
+               calls.push({ url, method: init.method, body: init.body });
+               if (url.endsWith('/voting/polls/2026-12-01/ballot')) {
+                    return jsonResponse({ songPublicIds: [songPublicId], submittedAt: '2026-11-30T10:00:00Z' });
+               }
+               if (url.endsWith('/voting/polls/2026-12-01')) {
+                    return jsonResponse({
+                         poll: {
+                              targetDate: '2026-12-01',
+                              state: 'open',
+                              maxRankedSongs: 5,
+                              ballotCutoffAt: '2026-12-01T00:00:00Z',
+                              generationError: null,
+                         },
+                    });
+               }
+               return jsonResponse({ maxRankedSongs: 5, showLiveResults: true });
+          },
+     });
+
+     const ballot = await client.request('voting.ballot.replace', {
+          params: { date: '2026-12-01' },
+          body: { songPublicIds: [songPublicId] },
+     });
+     assert.deepEqual(ballot.songPublicIds, [songPublicId]);
+     assert.ok(ballot.submittedAt instanceof Date);
+     assert.equal(calls[0].method, 'PUT');
+     assert.deepEqual(JSON.parse(calls[0].body), { songPublicIds: [songPublicId] });
+
+     const poll = await client.request('voting.poll.get', { params: { date: '2026-12-01' } });
+     assert.equal(poll.poll.state, 'open');
+     assert.ok(poll.poll.ballotCutoffAt instanceof Date);
+
+     const settings = await client.request('voting.settings.update', {
+          body: { maxRankedSongs: 5, showLiveResults: true },
+     });
+     assert.deepEqual(settings, { maxRankedSongs: 5, showLiveResults: true });
+
+     await assert.rejects(
+          client.request('voting.ballot.replace', {
+               params: { date: '2026-12-01' },
+               body: { songPublicIds: [songPublicId, songPublicId] },
+          }),
+          /Response did not match|unique/,
+     );
+});
+
 test('requires a non-empty song search term', async () => {
      const client = createApiClient({ baseUrl: 'https://music.test', logger });
      await assert.rejects(client.request('songs.search'), TypeError);

@@ -11,7 +11,7 @@ import {
 interface DynamicScheduleBlockDbRecord {
   dynamic_schedule_entry_id: number;
   static_schedule_block_id: number;
-  schedule_date: Date;
+  schedule_date: Date | string;
   dynamic_schedule_entry_status_id: number;
   updated_by_user_id?: number;
   updated_by_actor_type_id: number;
@@ -45,13 +45,38 @@ export const getDynamicSchedule = async (): Promise<DynamicScheduleBlock[]> => {
   try {
     connection = await getPool().getConnection();
     const result = await connection.query<DbRecord[]>(
-      'select dynamic_schedule_entries.static_schedule_block_id, day_of_week, start_time, end_time, label, description, genre_id, is_active, dynamic_schedule_entries.updated_by_user_id as dynamic_updated_by_user_id, dynamic_schedule_entries.created_at as dynamic_created_at, static_schedule_blocks.created_at as static_created_at, dynamic_schedule_entries.updated_at as dynamic_updated, static_schedule_blocks.updated_at as static_updated from dynamic_schedule_entries join static_schedule_blocks on static_schedule_blocks.static_schedule_block_id = dynamic_schedule_entries.static_schedule_block_id;',
+      `SELECT dynamic_schedule_entries.dynamic_schedule_entry_id,
+              dynamic_schedule_entries.static_schedule_block_id,
+              dynamic_schedule_entries.schedule_date,
+              dynamic_schedule_entries.dynamic_schedule_entry_status_id,
+              dynamic_schedule_entry_statuses.status_code,
+              dynamic_schedule_entries.created_at,
+              dynamic_schedule_entries.updated_at,
+              static_schedule_blocks.day_of_week,
+              static_schedule_blocks.start_time,
+              static_schedule_blocks.end_time,
+              static_schedule_blocks.label,
+              static_schedule_blocks.description,
+              static_schedule_blocks.genre_id,
+              static_schedule_blocks.is_active,
+              static_schedule_blocks.created_at,
+              static_schedule_blocks.updated_at
+       FROM dynamic_schedule_entries
+       JOIN static_schedule_blocks
+         ON static_schedule_blocks.static_schedule_block_id = dynamic_schedule_entries.static_schedule_block_id
+       JOIN dynamic_schedule_entry_statuses
+         ON dynamic_schedule_entry_statuses.dynamic_schedule_entry_status_id = dynamic_schedule_entries.dynamic_schedule_entry_status_id
+       ORDER BY dynamic_schedule_entries.scheduled_start_at,
+                dynamic_schedule_entries.dynamic_schedule_entry_id;`,
     );
     return result.map(row => {
-      assert(row.day_of_week < daysOfWeek.length);
+      const scheduleDate = row.schedule_date instanceof Date ? row.schedule_date : new Date(`${row.schedule_date}T00:00:00Z`);
+      const dayOfWeekIndex =
+        row.day_of_week === null ? (scheduleDate.getUTCDay() + 6) % 7 : row.day_of_week;
+      assert(dayOfWeekIndex >= 0 && dayOfWeekIndex < daysOfWeek.length);
       return {
         id: row.dynamic_schedule_entry_id,
-        scheduleDate: row.schedule_date,
+        scheduleDate,
         status: {
           id: row.dynamic_schedule_entry_status_id,
           code: row.status_code,
@@ -60,7 +85,7 @@ export const getDynamicSchedule = async (): Promise<DynamicScheduleBlock[]> => {
         updatedAt: row.updated_at,
         staticScheduleBlock: {
           id: row.static_schedule_block_id,
-          dayOfWeek: daysOfWeek[row.day_of_week] as WeekDay,
+          dayOfWeek: daysOfWeek[dayOfWeekIndex] as WeekDay,
           startTime: row.start_time,
           endTime: row.end_time,
           label: row.label,

@@ -24,7 +24,7 @@ export interface SessionTokens {
 
 export interface StaticScheduleBlock {
      id: number;
-     dayOfWeek: WeekDay;
+     dayOfWeek: WeekDay | null;
      startTime: string;
      endTime: string;
      label: string;
@@ -126,6 +126,42 @@ export interface SongPage {
      nextCursor: string | null;
 }
 
+export type VotingPollState = 'open' | 'filling' | 'closed' | 'no_schedule' | 'generation_failed';
+
+export interface VotingSettings {
+     maxRankedSongs: number;
+     showLiveResults: boolean;
+}
+
+export interface VotingPoll {
+     targetDate: string;
+     state: VotingPollState;
+     maxRankedSongs: number;
+     ballotCutoffAt: Date;
+     generationError: string | null;
+}
+
+export interface VotingBallot {
+     songPublicIds: string[];
+     submittedAt: Date | null;
+}
+
+export interface VotingCandidateQuery extends SongSearchQuery {}
+
+export interface VotingResultItem {
+     song: SongSummary;
+     rank: number;
+     totalPoints: number;
+     firstPlaceVotes: number;
+     selectedForQueue: boolean;
+}
+
+export interface VotingResults {
+     targetDate: string;
+     resultsAvailable: boolean;
+     items: VotingResultItem[];
+}
+
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 type EndpointAuthMode = 'none' | 'session' | 'refresh';
 export type WireValue<DomainType> = DomainType extends Date
@@ -222,6 +258,13 @@ export interface ApiEndpointMap {
      'queue.skip': ApiEndpointContract<'POST', '/queue/:queueId/skip', QueueItem, never, { queueId: string }, never, 'session', true>;
      'queue.remove': ApiEndpointContract<'POST', '/queue/:queueId/remove', QueueItem, never, { queueId: string }, never, 'session', true>;
      'queue.requeue': ApiEndpointContract<'POST', '/queue/:queueId/requeue', QueueItem, never, { queueId: string }, never, 'session', true>;
+     'voting.poll.get': ApiEndpointContract<'GET', '/voting/polls/:date', { poll: VotingPoll | null }, never, { date: string }, never, 'session'>;
+     'voting.candidates.search': ApiEndpointContract<'GET', '/voting/polls/:date/candidates', SongPage, never, { date: string }, VotingCandidateQuery, 'session'>;
+     'voting.ballot.get': ApiEndpointContract<'GET', '/voting/polls/:date/ballot', VotingBallot, never, { date: string }, never, 'session'>;
+     'voting.ballot.replace': ApiEndpointContract<'PUT', '/voting/polls/:date/ballot', VotingBallot, { songPublicIds: string[] }, { date: string }, never, 'session'>;
+     'voting.results.get': ApiEndpointContract<'GET', '/voting/polls/:date/results', VotingResults, never, { date: string }, never, 'session'>;
+     'voting.settings.get': ApiEndpointContract<'GET', '/voting/settings', VotingSettings, never, never, never, 'session'>;
+     'voting.settings.update': ApiEndpointContract<'PATCH', '/voting/settings', VotingSettings, VotingSettings, never, never, 'session'>;
      'security.permissions.me': ApiEndpointContract<'GET', '/security/@me/permissions', Permission[], never, never, never, 'session'>;
      'security.roles.me': ApiEndpointContract<'GET', '/security/@me/roles', Role[] | null, never, never, never, 'session'>;
      'security.audit.list': ApiEndpointContract<'GET', '/security/audit', AuditPage, never, never, AuditQuery, 'session'>;
@@ -323,6 +366,15 @@ const asDate = (value: unknown, name: string): Date => {
      if (Number.isNaN(result.getTime())) throw new TypeError(`Expected ${name} to be a valid date`);
      return result;
 };
+const isDateOnly = (value: string): boolean => {
+     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+     if (!match) return false;
+     const year = Number(match[1]);
+     const month = Number(match[2]);
+     const day = Number(match[3]);
+     const date = new Date(Date.UTC(year, month - 1, day));
+     return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+};
 const asArray = <ArrayItem>(value: unknown, name: string, parse: (item: unknown) => ArrayItem): ArrayItem[] => {
      if (!Array.isArray(value)) throw new TypeError(`Expected ${name} to be an array`);
      return value.map(parse);
@@ -349,7 +401,7 @@ const parseBlock = (value: unknown): StaticScheduleBlock => {
      const block = asRecord(value, 'schedule block');
      return {
           id: asNumber(block['id'], 'id'),
-          dayOfWeek: weekday(block['dayOfWeek']),
+          dayOfWeek: block['dayOfWeek'] === null ? null : weekday(block['dayOfWeek']),
           startTime: asString(block['startTime'], 'startTime'),
           endTime: asString(block['endTime'], 'endTime'),
           label: asString(block['label'], 'label'),
@@ -409,6 +461,7 @@ const parsePermission = (value: unknown): Permission => {
           'permissions.roles.manage',
           'queue.view',
           'queue.manage',
+          'voting.manage',
           'scheduling.static.view',
           'scheduling.static.manage',
           'scheduling.dynamic.view',
@@ -512,6 +565,62 @@ const parseSongPage = (value: unknown): SongPage => {
           nextCursor: asNullableString(page['nextCursor'], 'nextCursor'),
      };
 };
+const parseVotingSettings = (value: unknown): VotingSettings => {
+     const settings = asRecord(value, 'voting settings');
+     const maxRankedSongs = asNumber(settings['maxRankedSongs'], 'maxRankedSongs');
+     if (!Number.isInteger(maxRankedSongs) || maxRankedSongs < 1 || maxRankedSongs > 20) {
+          throw new TypeError('maxRankedSongs must be an integer between 1 and 20');
+     }
+     return {
+          maxRankedSongs,
+          showLiveResults: asBoolean(settings['showLiveResults'], 'showLiveResults'),
+     };
+};
+const parseVotingPoll = (value: unknown): VotingPoll => {
+     const poll = asRecord(value, 'voting poll');
+     const state = asString(poll['state'], 'state');
+     const states: VotingPollState[] = ['open', 'filling', 'closed', 'no_schedule', 'generation_failed'];
+     if (!states.includes(state as VotingPollState)) throw new TypeError(`Unknown voting poll state: ${state}`);
+     const targetDate = asString(poll['targetDate'], 'targetDate');
+     if (!isDateOnly(targetDate)) throw new TypeError('targetDate must be YYYY-MM-DD');
+     const maxRankedSongs = asNumber(poll['maxRankedSongs'], 'maxRankedSongs');
+     if (!Number.isInteger(maxRankedSongs) || maxRankedSongs < 1 || maxRankedSongs > 20) {
+          throw new TypeError('maxRankedSongs must be an integer between 1 and 20');
+     }
+     return {
+          targetDate,
+          state: state as VotingPollState,
+          maxRankedSongs,
+          ballotCutoffAt: asDate(poll['ballotCutoffAt'], 'ballotCutoffAt'),
+          generationError: asNullableString(poll['generationError'], 'generationError'),
+     };
+};
+const parseVotingBallot = (value: unknown): VotingBallot => {
+     const ballot = asRecord(value, 'voting ballot');
+     return {
+          songPublicIds: asArray(ballot['songPublicIds'], 'songPublicIds', item => publicId(item, 'song publicId')),
+          submittedAt: ballot['submittedAt'] === null ? null : asDate(ballot['submittedAt'], 'submittedAt'),
+     };
+};
+const parseVotingResults = (value: unknown): VotingResults => {
+     const results = asRecord(value, 'voting results');
+     const targetDate = asString(results['targetDate'], 'targetDate');
+     if (!isDateOnly(targetDate)) throw new TypeError('targetDate must be YYYY-MM-DD');
+     return {
+          targetDate,
+          resultsAvailable: asBoolean(results['resultsAvailable'], 'resultsAvailable'),
+          items: asArray(results['items'], 'items', itemValue => {
+               const item = asRecord(itemValue, 'voting result item');
+               return {
+                    song: parseSongSummary(item['song']),
+                    rank: asNumber(item['rank'], 'rank'),
+                    totalPoints: asNumber(item['totalPoints'], 'totalPoints'),
+                    firstPlaceVotes: asNumber(item['firstPlaceVotes'], 'firstPlaceVotes'),
+                    selectedForQueue: asBoolean(item['selectedForQueue'], 'selectedForQueue'),
+               };
+          }),
+     };
+};
 const parseStatus = <ExpectedStatus extends 'ok' | 'Ok'>(value: unknown, expected: ExpectedStatus): { status: ExpectedStatus } => {
      const status = asString(asRecord(value)['status'], 'status');
      if (status !== expected) throw new TypeError(`Unexpected status: ${status}`);
@@ -598,6 +707,28 @@ const validateQueueQuery = (input: unknown): void => {
 const validatePublicId = (input: unknown, name: string): void => {
      const value = asRecord(asRecord(input ?? {})['params'] ?? {}, 'params')[name];
      publicId(value, name);
+};
+const validateVotingDate = (input: unknown): void => {
+     const value = asString(asRecord(asRecord(input ?? {})['params'] ?? {}, 'params')['date'], 'date');
+     if (!isDateOnly(value)) {
+          throw new TypeError('date must be YYYY-MM-DD');
+     }
+};
+const validateVotingCandidateQuery = (input: unknown): void => {
+     validateVotingDate(input);
+     const query = asRecord(asRecord(input ?? {})['query'] ?? {}, 'query');
+     if (typeof query['q'] !== 'string' || query['q'].trim().length === 0) throw new TypeError('q must be a non-empty string');
+     validatePageQuery(query);
+};
+const validateVotingBallot = (input: unknown): void => {
+     validateVotingDate(input);
+     const body = bodyOf(input);
+     const songPublicIds = asArray(body['songPublicIds'], 'songPublicIds', item => publicId(item, 'songPublicId'));
+     if (songPublicIds.length > 20) throw new TypeError('songPublicIds must contain at most 20 songs');
+     if (new Set(songPublicIds).size !== songPublicIds.length) throw new TypeError('songPublicIds must be unique');
+};
+const validateVotingSettings = (input: unknown): void => {
+     parseVotingSettings(bodyOf(input));
 };
 const validateIdempotencyKey = (input: unknown): void => {
      const key = asString(asRecord(input ?? {})['idempotencyKey'], 'idempotencyKey');
@@ -806,6 +937,57 @@ const routes = {
           idempotencyRequired: true,
           validate: validateQueueAction,
           parse: parseQueueItem,
+     },
+     'voting.poll.get': {
+          method: 'GET',
+          path: '/voting/polls/:date',
+          auth: 'session',
+          validate: validateVotingDate,
+          parse: responseValue => {
+               const response = asRecord(responseValue, 'voting poll response');
+               return { poll: response['poll'] === null ? null : parseVotingPoll(response['poll']) };
+          },
+     },
+     'voting.candidates.search': {
+          method: 'GET',
+          path: '/voting/polls/:date/candidates',
+          auth: 'session',
+          validate: validateVotingCandidateQuery,
+          parse: parseSongPage,
+     },
+     'voting.ballot.get': {
+          method: 'GET',
+          path: '/voting/polls/:date/ballot',
+          auth: 'session',
+          validate: validateVotingDate,
+          parse: parseVotingBallot,
+     },
+     'voting.ballot.replace': {
+          method: 'PUT',
+          path: '/voting/polls/:date/ballot',
+          auth: 'session',
+          validate: validateVotingBallot,
+          parse: parseVotingBallot,
+     },
+     'voting.results.get': {
+          method: 'GET',
+          path: '/voting/polls/:date/results',
+          auth: 'session',
+          validate: validateVotingDate,
+          parse: parseVotingResults,
+     },
+     'voting.settings.get': {
+          method: 'GET',
+          path: '/voting/settings',
+          auth: 'session',
+          parse: parseVotingSettings,
+     },
+     'voting.settings.update': {
+          method: 'PATCH',
+          path: '/voting/settings',
+          auth: 'session',
+          validate: validateVotingSettings,
+          parse: parseVotingSettings,
      },
      'security.permissions.me': {
           method: 'GET',

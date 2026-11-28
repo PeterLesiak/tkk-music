@@ -73,6 +73,12 @@ type QueueItemRecord = {
   song_id: number;
 };
 
+export type VotingScheduleCapacity = {
+  dynamicScheduleEntryId: number;
+  availableDurationMs: number;
+  activeSongIds: number[];
+};
+
 type QueueCursor = {
   position: number;
   queueId: number;
@@ -238,7 +244,22 @@ const parseExternalUrl = (value: string): string | null => {
 const placeholdersFor = (values: readonly unknown[]): string =>
   values.map(() => '?').join(', ');
 
-const withQueueTransaction = async <Result>(
+export const effectiveSongDurationSql = (songAlias: string): string =>
+  `COALESCE(NULLIF(${songAlias}.duration_ms, 0), (
+     SELECT audio.duration_ms
+     FROM song_audio_files AS audio
+     JOIN audio_file_statuses AS file_statuses ON file_statuses.audio_file_status_id = audio.audio_file_status_id
+     JOIN storage_backends AS backends ON backends.storage_backend_id = audio.storage_backend_id
+     WHERE audio.song_id = ${songAlias}.song_id
+       AND file_statuses.status_code = 'ready'
+       AND backends.backend_code = 'external_url'
+       AND audio.duration_ms > 0
+       AND (audio.storage_location LIKE 'https://%' OR audio.storage_location LIKE 'http://%')
+     ORDER BY audio.is_primary DESC, audio.song_audio_file_id
+     LIMIT 1
+   ))`;
+
+export const withQueueTransaction = async <Result>(
   operation: (connection: PoolConnection) => Promise<Result>,
 ): Promise<Result> => {
   const connection = await getPool().getConnection();
@@ -289,7 +310,7 @@ const actorTypeId = async (
   return Number(rows[0]!.actor_type_id);
 };
 
-const loadSongSummaries = async (
+export const loadSongSummaries = async (
   connection: PoolConnection,
   songIds: readonly number[],
 ): Promise<Map<number, SongSummary>> => {
@@ -358,6 +379,8 @@ const loadSongSummaries = async (
 
   const songs = new Map<number, SongSummary>();
   for (const row of songRows) {
+    const audioFiles = audioBySong.get(Number(row.song_id)) ?? [];
+    const songDurationMs = row.duration_ms === null ? null : Number(row.duration_ms);
     songs.set(Number(row.song_id), {
       publicId: row.public_id.toLowerCase(),
       title: row.title,
@@ -366,8 +389,11 @@ const loadSongSummaries = async (
         row.album_public_id === null || row.album_title === null
           ? null
           : { publicId: row.album_public_id.toLowerCase(), title: row.album_title },
-      durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
-      audioFiles: audioBySong.get(Number(row.song_id)) ?? [],
+      durationMs:
+        songDurationMs !== null && songDurationMs > 0
+          ? songDurationMs
+          : audioFiles.find(audioFile => audioFile.durationMs !== null && audioFile.durationMs > 0)?.durationMs ?? null,
+      audioFiles,
     });
   }
   return songs;
@@ -467,7 +493,8 @@ export const enqueueSong = async (
 ): Promise<QueueItem> =>
   withQueueTransaction(async connection => {
     const songRows = await connection.query<SongStatusRecord[]>(
-      `SELECT songs.song_id, song_statuses.status_code, songs.duration_ms
+      `SELECT songs.song_id, song_statuses.status_code,
+              ${effectiveSongDurationSql('songs')} AS duration_ms
        FROM songs
        JOIN song_statuses ON song_statuses.song_status_id = songs.song_status_id
        WHERE songs.public_id = UNHEX(?);`,
@@ -486,7 +513,7 @@ export const enqueueSong = async (
       [song.song_id],
     );
     const hasPlayableAudio = playableAudioRows.some(row => parseExternalUrl(row.storage_location) !== null);
-    if (song.status_code !== 'active' || !hasPlayableAudio) {
+    if (song.status_code !== 'active' || !hasPlayableAudio || Number(song.duration_ms ?? 0) <= 0) {
       throw new QueueError(409, 'song_not_queueable');
     }
 
@@ -538,6 +565,8 @@ export const searchSongs = async (query: SongSearchQuery): Promise<SongPage> => 
   const pattern = `%${escapeLikeTerm(query.q.trim().toLowerCase())}%`;
   const where: string[] = [
     "song_statuses.status_code = 'active'",
+    "EXISTS (SELECT 1 FROM song_audio_files AS candidate_audio JOIN audio_file_statuses AS candidate_status ON candidate_status.audio_file_status_id = candidate_audio.audio_file_status_id JOIN storage_backends AS candidate_backend ON candidate_backend.storage_backend_id = candidate_audio.storage_backend_id WHERE candidate_audio.song_id = songs.song_id AND candidate_status.status_code = 'ready' AND candidate_backend.backend_code = 'external_url' AND (candidate_audio.storage_location LIKE 'https://%' OR candidate_audio.storage_location LIKE 'http://%'))",
+    `${effectiveSongDurationSql('songs')} > 0`,
     "(LOWER(songs.title) LIKE ? ESCAPE '!' OR LOWER(artists.display_name) LIKE ? ESCAPE '!' OR LOWER(albums.title) LIKE ? ESCAPE '!')",
   ];
   const parameters: unknown[] = [pattern, pattern, pattern];
@@ -663,7 +692,7 @@ const getPendingQueueRows = async (
 ): Promise<QueueEntryForAllocation[]> =>
   connection.query<QueueEntryForAllocation[]>(
     `SELECT song_queue.queue_id, LOWER(HEX(song_queue.public_id)) AS public_id,
-            song_queue.song_id, songs.duration_ms, song_queue.queue_position
+            song_queue.song_id, ${effectiveSongDurationSql('songs')} AS duration_ms, song_queue.queue_position
      FROM song_queue
      JOIN queue_statuses ON queue_statuses.queue_status_id = song_queue.queue_status_id
      JOIN songs ON songs.song_id = song_queue.song_id
@@ -673,7 +702,9 @@ const getPendingQueueRows = async (
 
 const getLatestAllocatedEntry = async (
   connection: PoolConnection,
+  throughScheduleDate?: string,
 ): Promise<{ dynamicScheduleEntryId: number; scheduledStartAt: Date } | null> => {
+  const dateFilter = throughScheduleDate === undefined ? '' : 'AND dynamic_schedule_entries.schedule_date <= ?';
   const rows = await connection.query<{
     dynamic_schedule_entry_id: number;
     scheduled_start_at: Date;
@@ -685,8 +716,10 @@ const getLatestAllocatedEntry = async (
      JOIN dynamic_schedule_entries ON dynamic_schedule_entries.dynamic_schedule_entry_id = song_queue.allocated_dynamic_schedule_entry_id
      WHERE song_queue.allocated_dynamic_schedule_entry_id IS NOT NULL
        AND queue_statuses.status_code <> 'removed'
+       ${dateFilter}
      ORDER BY song_queue.queue_position DESC, song_queue.queue_id DESC
      LIMIT 1;`,
+    throughScheduleDate === undefined ? [] : [throughScheduleDate],
   );
   const row = rows[0];
   return row
@@ -700,8 +733,11 @@ const getLatestAllocatedEntry = async (
 const getAvailableEntries = async (
   connection: PoolConnection,
   firstEntry: { dynamicScheduleEntryId: number; scheduledStartAt: Date } | null,
+  throughScheduleDate?: string,
 ): Promise<DynamicEntryRecord[]> => {
   const parameters: unknown[] = [];
+  const dateFilter = throughScheduleDate === undefined ? '' : 'AND dynamic_schedule_entries.schedule_date <= ?';
+  if (throughScheduleDate !== undefined) parameters.push(throughScheduleDate);
   let firstEntryFilter = '';
   if (firstEntry) {
     firstEntryFilter = `AND (dynamic_schedule_entries.scheduled_start_at > ? OR
@@ -722,6 +758,7 @@ const getAvailableEntries = async (
        ON dynamic_schedule_entry_statuses.dynamic_schedule_entry_status_id = dynamic_schedule_entries.dynamic_schedule_entry_status_id
      WHERE dynamic_schedule_entry_statuses.status_code = 'playable'
        AND dynamic_schedule_entries.scheduled_end_at > CURRENT_TIMESTAMP(6)
+       ${dateFilter}
        ${firstEntryFilter}
      ORDER BY dynamic_schedule_entries.scheduled_start_at,
               dynamic_schedule_entries.dynamic_schedule_entry_id
@@ -735,7 +772,7 @@ const allocatedDuration = async (
   dynamicScheduleEntryId: number,
 ): Promise<number> => {
   const rows = await connection.query<{ duration_ms: number | bigint | string | null }[]>(
-    `SELECT COALESCE(SUM(songs.duration_ms), 0) AS duration_ms
+    `SELECT COALESCE(SUM(${effectiveSongDurationSql('songs')}), 0) AS duration_ms
      FROM song_queue
      JOIN queue_statuses ON queue_statuses.queue_status_id = song_queue.queue_status_id
      JOIN songs ON songs.song_id = song_queue.song_id
@@ -778,11 +815,12 @@ const allocatePendingRows = async (
   connection: PoolConnection,
   actor: QueueActor,
   maximumItems = Number.POSITIVE_INFINITY,
+  throughScheduleDate?: string,
 ): Promise<{ allocatedCount: number; blockedByDuplicateSong: boolean }> => {
   const pendingRows = await getPendingQueueRows(connection);
   if (pendingRows.length === 0) return { allocatedCount: 0, blockedByDuplicateSong: false };
-  const latestEntry = await getLatestAllocatedEntry(connection);
-  const entries = await getAvailableEntries(connection, latestEntry);
+  const latestEntry = await getLatestAllocatedEntry(connection, throughScheduleDate);
+  const entries = await getAvailableEntries(connection, latestEntry, throughScheduleDate);
   const queueCandidates = pendingRows.map(row => ({
     queueId: Number(row.queue_id),
     songId: Number(row.song_id),
@@ -838,6 +876,111 @@ export const allocateQueuedSongs = async (): Promise<number> =>
     const result = await allocatePendingRows(connection, { type: 'system', userId: null });
     return result.allocatedCount;
   });
+
+export const allocateQueuedSongsThroughDate = async (targetDate: string): Promise<number> =>
+  withQueueTransaction(async connection => {
+    const result = await allocatePendingRows(
+      connection,
+      { type: 'system', userId: null },
+      Number.POSITIVE_INFINITY,
+      targetDate,
+    );
+    return result.allocatedCount;
+  });
+
+export const getVotingScheduleCapacity = async (
+  connection: PoolConnection,
+  targetDate: string,
+): Promise<VotingScheduleCapacity[]> => {
+  const rows = await connection.query<{
+    dynamic_schedule_entry_id: number;
+    duration_ms: number | bigint | string;
+  }[]>(
+    `SELECT dynamic_schedule_entries.dynamic_schedule_entry_id,
+            TIMESTAMPDIFF(
+              MICROSECOND,
+              GREATEST(dynamic_schedule_entries.scheduled_start_at, CURRENT_TIMESTAMP(6)),
+              dynamic_schedule_entries.scheduled_end_at
+            ) / 1000 AS duration_ms
+     FROM dynamic_schedule_entries
+     JOIN dynamic_schedule_entry_statuses
+       ON dynamic_schedule_entry_statuses.dynamic_schedule_entry_status_id = dynamic_schedule_entries.dynamic_schedule_entry_status_id
+     WHERE dynamic_schedule_entries.schedule_date = ?
+       AND dynamic_schedule_entries.scheduled_end_at > CURRENT_TIMESTAMP(6)
+       AND dynamic_schedule_entry_statuses.status_code IN ('playable', 'in_progress')
+     ORDER BY dynamic_schedule_entries.scheduled_start_at, dynamic_schedule_entries.dynamic_schedule_entry_id
+     FOR UPDATE;`,
+    [targetDate],
+  );
+  const capacities: VotingScheduleCapacity[] = [];
+  for (const row of rows) {
+    const dynamicScheduleEntryId = Number(row.dynamic_schedule_entry_id);
+    const allocatedMs = await allocatedDuration(connection, dynamicScheduleEntryId);
+    capacities.push({
+      dynamicScheduleEntryId,
+      availableDurationMs: Math.max(0, Number(row.duration_ms) - allocatedMs),
+      activeSongIds: await activeSongIdsInEntry(connection, dynamicScheduleEntryId),
+    });
+  }
+  return capacities;
+};
+
+export type VotingQueueSelection = {
+  songId: number;
+  dynamicScheduleEntryId: number;
+};
+
+export const enqueueVotingSelections = async (
+  connection: PoolConnection,
+  pollId: number,
+  selections: readonly VotingQueueSelection[],
+  actor: QueueActor,
+): Promise<void> => {
+  if (selections.length === 0) return;
+  const statuses = await statusIds(connection);
+  const allocatedStatusId = statuses.get('allocated');
+  if (allocatedStatusId === undefined) throw new Error('Missing queue status: allocated');
+  const systemActorTypeId = await actorTypeId(connection, 'system');
+  let queuePosition = await nextQueuePosition(connection);
+  const allocatedPositions = new Map<number, number>();
+  for (const selection of selections) {
+    let allocatedPosition = allocatedPositions.get(selection.dynamicScheduleEntryId);
+    if (allocatedPosition === undefined) {
+      allocatedPosition = await nextAllocatedPosition(connection, selection.dynamicScheduleEntryId);
+    }
+    const publicId = makePublicId();
+    await connection.query(
+      `INSERT INTO song_queue
+         (public_id, song_id, queue_status_id, queue_position, added_by_actor_type_id,
+          voting_poll_id, allocated_dynamic_schedule_entry_id, allocated_position, allocated_at)
+       VALUES (UNHEX(?), ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6));`,
+      [
+        publicId,
+        selection.songId,
+        allocatedStatusId,
+        queuePosition++,
+        systemActorTypeId,
+        pollId,
+        selection.dynamicScheduleEntryId,
+        allocatedPosition,
+      ],
+    );
+    allocatedPositions.set(selection.dynamicScheduleEntryId, allocatedPosition + 1);
+    await writeQueueAudit(
+      connection,
+      actor,
+      'queue.allocate',
+      publicId,
+      { status: 'queued' },
+      {
+        status: 'allocated',
+        dynamicScheduleEntryId: selection.dynamicScheduleEntryId,
+        allocatedPosition,
+        votingPollId: pollId,
+      },
+    );
+  }
+};
 
 export const allocateQueueItem = async (
   queuePublicId: string,

@@ -8,7 +8,7 @@ type TimeOnly = `${string}:${string}:${string}`;
 
 export interface StaticScheduleBlockDbRecord {
   static_schedule_block_id: number;
-  day_of_week: number; // indexed from 0
+  day_of_week: number | null; // current API convention: Monday is 0; null applies every day
   start_time: TimeOnly;
   end_time: TimeOnly;
   label: string;
@@ -44,7 +44,7 @@ export type WeekDay = Extract<typeof days>;
 type Genre = {};
 export type StaticScheduleBlock = {
   id: number;
-  dayOfWeek: WeekDay;
+  dayOfWeek: WeekDay | null;
   startTime: TimeOnly;
   endTime: TimeOnly;
   label: string;
@@ -60,10 +60,10 @@ const SELECT_COLUMNS =
   'static_schedule_block_id, day_of_week, start_time, end_time, label, description, genre_id, is_active, updated_by_user_id, created_at, updated_at';
 
 const toBlock = (row: StaticScheduleBlockDbRecord): StaticScheduleBlock => {
-  assert(row.day_of_week < days.length);
+  assert(row.day_of_week === null || (row.day_of_week >= 0 && row.day_of_week < days.length));
   return {
     id: row.static_schedule_block_id,
-    dayOfWeek: days[row.day_of_week] as WeekDay,
+    dayOfWeek: row.day_of_week === null ? null : days[row.day_of_week] as WeekDay,
     startTime: row.start_time,
     endTime: row.end_time,
     label: row.label,
@@ -85,7 +85,7 @@ type AuditSnapshotRow = Pick<
   | 'is_active'
 >;
 const snapshot = (row: AuditSnapshotRow) => ({
-  dayOfWeek: days[row.day_of_week],
+  dayOfWeek: row.day_of_week === null ? null : days[row.day_of_week],
   startTime: row.start_time,
   endTime: row.end_time,
   label: row.label,
