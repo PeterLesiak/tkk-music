@@ -61,6 +61,71 @@ export type AuditQuery = Omit<AuditLogFilters, 'from' | 'to'> & {
      to?: Date | string;
 };
 
+export type QueueStatus = 'queued' | 'allocated' | 'playing' | 'played' | 'skipped' | 'removed';
+
+export interface SongArtistSummary {
+     publicId: string;
+     displayName: string;
+}
+
+export interface SongAlbumSummary {
+     publicId: string;
+     title: string;
+}
+
+export interface SongAudioMetadata {
+     format: string;
+     bitrateKbps: number | null;
+     sampleRateHz: number | null;
+     channels: number | null;
+     durationMs: number | null;
+     fileSizeBytes: number | null;
+     isPrimary: boolean;
+     url: string;
+}
+
+export interface SongSummary {
+     publicId: string;
+     title: string;
+     artists: SongArtistSummary[];
+     album: SongAlbumSummary | null;
+     durationMs: number | null;
+     audioFiles: SongAudioMetadata[];
+}
+
+export interface QueueItem {
+     id: string;
+     status: QueueStatus;
+     addedAt: Date;
+     queuePosition: number;
+     dynamicScheduleEntryId: number | null;
+     allocatedPosition: number | null;
+     song: SongSummary;
+}
+
+export interface QueueQuery {
+     status?: QueueStatus | QueueStatus[];
+     dynamicScheduleEntryId?: number;
+     cursor?: string;
+     limit?: number;
+}
+
+export interface SongSearchQuery {
+     q: string;
+     cursor?: string;
+     limit?: number;
+}
+
+export interface QueuePage {
+     items: QueueItem[];
+     nextCursor: string | null;
+}
+
+export interface SongPage {
+     items: SongSummary[];
+     nextCursor: string | null;
+}
+
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 type EndpointAuthMode = 'none' | 'session' | 'refresh';
 export type WireValue<DomainType> = DomainType extends Date
@@ -81,6 +146,7 @@ type ApiEndpointContract<
      PathParameters = never,
      QueryParameters = never,
      EndpointAuthorization extends EndpointAuthMode = 'none',
+     IdempotencyRequired extends boolean = false,
 > = {
      method: EndpointMethod;
      path: RoutePath;
@@ -90,6 +156,7 @@ type ApiEndpointContract<
      params: PathParameters;
      query: QueryParameters;
      auth: EndpointAuthorization;
+     idempotencyRequired: IdempotencyRequired;
 };
 
 export interface ApiEndpointMap {
@@ -145,6 +212,16 @@ export interface ApiEndpointMap {
      >;
      'scheduling.static.delete': ApiEndpointContract<'DELETE', '/scheduler/static/:id', { status: 'Ok' }, never, { id: number }, never, 'session'>;
      'scheduling.dynamic.list': ApiEndpointContract<'GET', '/scheduler/dynamic', DynamicScheduleEntry[], never, never, never, 'session'>;
+     'songs.search': ApiEndpointContract<'GET', '/songs', SongPage, never, never, SongSearchQuery, 'session'>;
+     'songs.getByPublicId': ApiEndpointContract<'GET', '/songs/:publicId', SongSummary, never, { publicId: string }, never, 'session'>;
+     'queue.list': ApiEndpointContract<'GET', '/queue', QueuePage, never, never, QueueQuery, 'session'>;
+     'queue.enqueue': ApiEndpointContract<'POST', '/queue', QueueItem, { songPublicId: string }, never, never, 'session', true>;
+     'queue.allocate': ApiEndpointContract<'POST', '/queue/:queueId/allocate', QueueItem, never, { queueId: string }, never, 'session', true>;
+     'queue.start': ApiEndpointContract<'POST', '/queue/:queueId/start', QueueItem, never, { queueId: string }, never, 'session', true>;
+     'queue.complete': ApiEndpointContract<'POST', '/queue/:queueId/complete', QueueItem, never, { queueId: string }, never, 'session', true>;
+     'queue.skip': ApiEndpointContract<'POST', '/queue/:queueId/skip', QueueItem, never, { queueId: string }, never, 'session', true>;
+     'queue.remove': ApiEndpointContract<'POST', '/queue/:queueId/remove', QueueItem, never, { queueId: string }, never, 'session', true>;
+     'queue.requeue': ApiEndpointContract<'POST', '/queue/:queueId/requeue', QueueItem, never, { queueId: string }, never, 'session', true>;
      'security.permissions.me': ApiEndpointContract<'GET', '/security/@me/permissions', Permission[], never, never, never, 'session'>;
      'security.roles.me': ApiEndpointContract<'GET', '/security/@me/roles', Role[] | null, never, never, never, 'session'>;
      'security.audit.list': ApiEndpointContract<'GET', '/security/audit', AuditPage, never, never, AuditQuery, 'session'>;
@@ -152,9 +229,15 @@ export interface ApiEndpointMap {
 
 export type EndpointName = keyof ApiEndpointMap;
 export type EndpointResponse<EndpointKey extends EndpointName> = ApiEndpointMap[EndpointKey]['response'];
+type QueryRequestField<QueryParameters> = [QueryParameters] extends [never]
+     ? {}
+     : RequiredKeys<QueryParameters> extends never
+     ? { query?: QueryParameters }
+     : { query: QueryParameters };
 type EndpointRequestFields<EndpointKey extends EndpointName> = (ApiEndpointMap[EndpointKey]['params'] extends never ? {} : { params: ApiEndpointMap[EndpointKey]['params'] }) &
-     (ApiEndpointMap[EndpointKey]['query'] extends never ? {} : { query?: ApiEndpointMap[EndpointKey]['query'] }) &
-     (ApiEndpointMap[EndpointKey]['body'] extends never ? {} : { body: ApiEndpointMap[EndpointKey]['body'] });
+     QueryRequestField<ApiEndpointMap[EndpointKey]['query']> &
+     (ApiEndpointMap[EndpointKey]['body'] extends never ? {} : { body: ApiEndpointMap[EndpointKey]['body'] }) &
+     (ApiEndpointMap[EndpointKey]['idempotencyRequired'] extends true ? { idempotencyKey: string } : {});
 export interface RequestControls {
      signal?: AbortSignal;
      timeoutMs?: number;
@@ -218,7 +301,9 @@ type EndpointRuntime<EndpointKey extends EndpointName> = {
      auth: ApiEndpointMap[EndpointKey]['auth'];
      parse: (value: unknown) => EndpointResponse<EndpointKey>;
      validate?: (input: unknown) => void;
-};
+} & (ApiEndpointMap[EndpointKey]['idempotencyRequired'] extends true
+     ? { idempotencyRequired: true }
+     : { idempotencyRequired?: false });
 const asRecord = (value: unknown, name = 'value'): Record<string, unknown> => {
      if (typeof value !== 'object' || value === null || Array.isArray(value)) {
           throw new TypeError(`Expected ${name} to be an object`);
@@ -247,6 +332,12 @@ const asBoolean = (value: unknown, name: string): boolean => {
      return value;
 };
 const asNullableString = (value: unknown, name: string): string | null => (value === null ? null : asString(value, name));
+const asNullableNumber = (value: unknown, name: string): number | null => (value === null ? null : asNumber(value, name));
+const publicId = (value: unknown, name: string): string => {
+     const result = asString(value, name);
+     if (!/^[0-9a-f]{32}$/i.test(result)) throw new TypeError(`Expected ${name} to be a 32-character hexadecimal public ID`);
+     return result.toLowerCase();
+};
 const weekday = (value: unknown): WeekDay => {
      const day = asString(value, 'dayOfWeek');
      if (!['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'].includes(day)) {
@@ -353,6 +444,74 @@ const parseAuditPage = (value: unknown): AuditPage => {
           nextCursor: page['nextCursor'] === null ? null : asNumber(page['nextCursor'], 'nextCursor'),
      };
 };
+const parseSongSummary = (value: unknown): SongSummary => {
+     const song = asRecord(value, 'song');
+     const albumValue = song['album'];
+     const album = albumValue === null
+          ? null
+          : (() => {
+               const albumRecord = asRecord(albumValue, 'album');
+               return {
+                    publicId: publicId(albumRecord['publicId'], 'album publicId'),
+                    title: asString(albumRecord['title'], 'album title'),
+               };
+          })();
+     return {
+          publicId: publicId(song['publicId'], 'song publicId'),
+          title: asString(song['title'], 'song title'),
+          artists: asArray(song['artists'], 'artists', artistValue => {
+               const artist = asRecord(artistValue, 'artist');
+               return {
+                    publicId: publicId(artist['publicId'], 'artist publicId'),
+                    displayName: asString(artist['displayName'], 'artist displayName'),
+               };
+          }),
+          album,
+          durationMs: asNullableNumber(song['durationMs'], 'durationMs'),
+          audioFiles: asArray(song['audioFiles'], 'audioFiles', audioValue => {
+               const audio = asRecord(audioValue, 'audio file');
+               return {
+                    format: asString(audio['format'], 'format'),
+                    bitrateKbps: asNullableNumber(audio['bitrateKbps'], 'bitrateKbps'),
+                    sampleRateHz: asNullableNumber(audio['sampleRateHz'], 'sampleRateHz'),
+                    channels: asNullableNumber(audio['channels'], 'channels'),
+                    durationMs: asNullableNumber(audio['durationMs'], 'audio durationMs'),
+                    fileSizeBytes: asNullableNumber(audio['fileSizeBytes'], 'fileSizeBytes'),
+                    isPrimary: asBoolean(audio['isPrimary'], 'isPrimary'),
+                    url: asString(audio['url'], 'url'),
+               };
+          }),
+     };
+};
+const parseQueueItem = (value: unknown): QueueItem => {
+     const item = asRecord(value, 'queue item');
+     const status = asString(item['status'], 'queue status');
+     const allowedStatuses: QueueStatus[] = ['queued', 'allocated', 'playing', 'played', 'skipped', 'removed'];
+     if (!allowedStatuses.includes(status as QueueStatus)) throw new TypeError(`Unknown queue status: ${status}`);
+     return {
+          id: publicId(item['id'], 'queue item id'),
+          status: status as QueueStatus,
+          addedAt: asDate(item['addedAt'], 'addedAt'),
+          queuePosition: asNumber(item['queuePosition'], 'queuePosition'),
+          dynamicScheduleEntryId: asNullableNumber(item['dynamicScheduleEntryId'], 'dynamicScheduleEntryId'),
+          allocatedPosition: asNullableNumber(item['allocatedPosition'], 'allocatedPosition'),
+          song: parseSongSummary(item['song']),
+     };
+};
+const parseQueuePage = (value: unknown): QueuePage => {
+     const page = asRecord(value, 'queue page');
+     return {
+          items: asArray(page['items'], 'items', parseQueueItem),
+          nextCursor: asNullableString(page['nextCursor'], 'nextCursor'),
+     };
+};
+const parseSongPage = (value: unknown): SongPage => {
+     const page = asRecord(value, 'song page');
+     return {
+          items: asArray(page['items'], 'items', parseSongSummary),
+          nextCursor: asNullableString(page['nextCursor'], 'nextCursor'),
+     };
+};
 const parseStatus = <ExpectedStatus extends 'ok' | 'Ok'>(value: unknown, expected: ExpectedStatus): { status: ExpectedStatus } => {
      const status = asString(asRecord(value)['status'], 'status');
      if (status !== expected) throw new TypeError(`Unexpected status: ${status}`);
@@ -403,6 +562,55 @@ const validateAuditQuery = (input: unknown): void => {
           if (value !== undefined && !(value instanceof Date || typeof value === 'string')) throw new TypeError(`${key} must be a date`);
           if (value !== undefined && Number.isNaN(new Date(value as string | Date).getTime())) throw new TypeError(`${key} must be a valid date`);
      }
+};
+const validatePageQuery = (query: Record<string, unknown>): void => {
+     const limit = query['limit'];
+     if (limit !== undefined && (!Number.isInteger(limit) || (limit as number) < 1 || (limit as number) > 100)) {
+          throw new TypeError('limit must be an integer between 1 and 100');
+     }
+     const cursor = query['cursor'];
+     if (cursor !== undefined && (typeof cursor !== 'string' || cursor.length === 0)) {
+          throw new TypeError('cursor must be a non-empty string');
+     }
+};
+const validateSongSearch = (input: unknown): void => {
+     const query = asRecord(asRecord(input ?? {})['query'] ?? {}, 'query');
+     const searchTerm = asString(query['q'], 'q');
+     if (searchTerm.trim().length === 0) throw new TypeError('q must not be empty');
+     validatePageQuery(query);
+};
+const validateQueueQuery = (input: unknown): void => {
+     const query = asRecord(asRecord(input ?? {})['query'] ?? {}, 'query');
+     validatePageQuery(query);
+     const statusValue = query['status'];
+     const statuses = Array.isArray(statusValue) ? statusValue : statusValue === undefined ? [] : [statusValue];
+     const allowedStatuses: QueueStatus[] = ['queued', 'allocated', 'playing', 'played', 'skipped', 'removed'];
+     for (const status of statuses) {
+          if (typeof status !== 'string' || !allowedStatuses.includes(status as QueueStatus)) {
+               throw new TypeError(`Unknown queue status: ${String(status)}`);
+          }
+     }
+     const scheduleEntryId = query['dynamicScheduleEntryId'];
+     if (scheduleEntryId !== undefined && (!Number.isInteger(scheduleEntryId) || (scheduleEntryId as number) < 1)) {
+          throw new TypeError('dynamicScheduleEntryId must be a positive integer');
+     }
+};
+const validatePublicId = (input: unknown, name: string): void => {
+     const value = asRecord(asRecord(input ?? {})['params'] ?? {}, 'params')[name];
+     publicId(value, name);
+};
+const validateIdempotencyKey = (input: unknown): void => {
+     const key = asString(asRecord(input ?? {})['idempotencyKey'], 'idempotencyKey');
+     if (!/^[\x20-\x7e]{1,128}$/.test(key)) throw new TypeError('idempotencyKey must contain 1 to 128 printable ASCII characters');
+};
+const validateQueueAction = (input: unknown): void => {
+     validatePublicId(input, 'queueId');
+     validateIdempotencyKey(input);
+};
+const validateEnqueue = (input: unknown): void => {
+     const body = bodyOf(input);
+     publicId(body['songPublicId'], 'songPublicId');
+     validateIdempotencyKey(input);
 };
 
 const routes = {
@@ -521,6 +729,83 @@ const routes = {
                          updatedAt: asDate(entry['updatedAt'], 'updatedAt'),
                     };
                }),
+     },
+     'songs.search': {
+          method: 'GET',
+          path: '/songs',
+          auth: 'session',
+          validate: validateSongSearch,
+          parse: parseSongPage,
+     },
+     'songs.getByPublicId': {
+          method: 'GET',
+          path: '/songs/:publicId',
+          auth: 'session',
+          validate: input => validatePublicId(input, 'publicId'),
+          parse: parseSongSummary,
+     },
+     'queue.list': {
+          method: 'GET',
+          path: '/queue',
+          auth: 'session',
+          validate: validateQueueQuery,
+          parse: parseQueuePage,
+     },
+     'queue.enqueue': {
+          method: 'POST',
+          path: '/queue',
+          auth: 'session',
+          idempotencyRequired: true,
+          validate: validateEnqueue,
+          parse: parseQueueItem,
+     },
+     'queue.allocate': {
+          method: 'POST',
+          path: '/queue/:queueId/allocate',
+          auth: 'session',
+          idempotencyRequired: true,
+          validate: validateQueueAction,
+          parse: parseQueueItem,
+     },
+     'queue.start': {
+          method: 'POST',
+          path: '/queue/:queueId/start',
+          auth: 'session',
+          idempotencyRequired: true,
+          validate: validateQueueAction,
+          parse: parseQueueItem,
+     },
+     'queue.complete': {
+          method: 'POST',
+          path: '/queue/:queueId/complete',
+          auth: 'session',
+          idempotencyRequired: true,
+          validate: validateQueueAction,
+          parse: parseQueueItem,
+     },
+     'queue.skip': {
+          method: 'POST',
+          path: '/queue/:queueId/skip',
+          auth: 'session',
+          idempotencyRequired: true,
+          validate: validateQueueAction,
+          parse: parseQueueItem,
+     },
+     'queue.remove': {
+          method: 'POST',
+          path: '/queue/:queueId/remove',
+          auth: 'session',
+          idempotencyRequired: true,
+          validate: validateQueueAction,
+          parse: parseQueueItem,
+     },
+     'queue.requeue': {
+          method: 'POST',
+          path: '/queue/:queueId/requeue',
+          auth: 'session',
+          idempotencyRequired: true,
+          validate: validateQueueAction,
+          parse: parseQueueItem,
      },
      'security.permissions.me': {
           method: 'GET',
@@ -760,6 +1045,11 @@ export const createApiClient = (options: ApiClientOptions): ApiClient => {
           const url = buildUrl(endpoint, input);
           const requestInput = asRecord(input ?? {}, 'request options');
           const method = route.method;
+          const requestHeaders = { ...(controls.headers ?? {}) };
+          if (route.idempotencyRequired) {
+               requestHeaders['Idempotency-Key'] = asString(requestInput['idempotencyKey'], 'idempotencyKey');
+          }
+          const requestControls = { ...controls, headers: requestHeaders };
           const useCache = method === 'GET' && ttl > 0 && controls.cache !== false;
           const useDedupe = method === 'GET' && controls.signal === undefined && controls.deduplicate !== false;
           const headerKey = Object.entries(controls.headers ?? {})
@@ -774,7 +1064,7 @@ export const createApiClient = (options: ApiClientOptions): ApiClient => {
           }
           if (useDedupe && pending.has(key)) return cloneResponseValue(await pending.get(key)) as EndpointResponse<EndpointKey>;
           const operation = (async () => {
-               const result = await send(endpoint, url, method, requestInput['body'], bearer, controls, method === 'GET' && route.auth !== 'refresh');
+               const result = await send(endpoint, url, method, requestInput['body'], bearer, requestControls, method === 'GET' && route.auth !== 'refresh');
                if (method !== 'GET') cache.clear();
                const value = parse(endpoint, result);
                if (useCache) cache.set(key, { endpoint, expiresAt: Date.now() + ttl, value: cloneResponseValue(value) });

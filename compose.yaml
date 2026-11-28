@@ -1,0 +1,76 @@
+services:
+  mariadb:
+    image: mariadb:11.4
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?Set DB_ROOT_PASSWORD in packages/backend/.env}
+      MARIADB_DATABASE: ${DB_NAME:?Set DB_NAME in packages/backend/.env}
+      MARIADB_USER: ${DB_USER:?Set DB_USER in packages/backend/.env}
+      MARIADB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in packages/backend/.env}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7.4
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    working_dir: /workspace/packages/backend
+    env_file:
+      - ./packages/backend/.env
+    environment:
+      DB_HOST: mariadb
+      DB_SOCKET: ""
+      REDIS_URL: redis://redis:6379
+    command: ["pnpm", "migrate"]
+    volumes:
+      - ./packages/backend/database:/workspace/packages/backend/database:ro
+    depends_on:
+      mariadb:
+        condition: service_healthy
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    working_dir: /workspace/packages/backend
+    env_file:
+      - ./packages/backend/.env
+    environment:
+      DB_HOST: mariadb
+      DB_SOCKET: ""
+      REDIS_URL: redis://redis:6379
+    command: ["pnpm", "dev"]
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./packages/backend/src:/workspace/packages/backend/src
+      - ./packages/backend/database:/workspace/packages/backend/database:ro
+      - ./packages/api/src:/workspace/packages/api/src:ro
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  mariadb_data:
+  redis_data:

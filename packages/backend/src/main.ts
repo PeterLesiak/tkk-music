@@ -3,6 +3,8 @@ import router from './routes/routes.js';
 import { configDotenv } from 'dotenv';
 import type { PoolConfig } from 'mariadb';
 import { initialiseDbPool } from './data/db.js';
+import { initialiseIdempotencyStore } from './data/idempotency.js';
+import { startQueueAllocationWorker } from './data/queue.js';
 import { cleanupExpiredLoginAttempts } from './data/users.js';
 
 const PORT = 3000;
@@ -37,6 +39,8 @@ if (host) {
   throw 'Invalid host';
 }
 initialiseDbPool(config);
+initialiseIdempotencyStore(process.env['REDIS_URL']);
+startQueueAllocationWorker();
 
 const app = express();
 

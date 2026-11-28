@@ -177,3 +177,117 @@ test('supports abortable timeouts and cursor pagination', async () => {
           items.push(item);
      assert.deepEqual(items, [1, 2, 3]);
 });
+
+test('validates typed queue mutations, sends idempotency headers, and parses queue dates', async () => {
+     const queuePublicId = 'a'.repeat(32);
+     const songPublicId = 'b'.repeat(32);
+     const saved = { refreshToken: 'refresh-token' };
+     let mutationHeaders;
+     const client = createApiClient({
+          baseUrl: 'https://music.test',
+          logger,
+          tokens: {
+               getRefreshToken: () => saved.refreshToken,
+               setTokens: value => Object.assign(saved, value),
+          },
+          fetch: async (url, init) => {
+               if (url.endsWith('/auth/refresh')) return jsonResponse(tokens(1));
+               mutationHeaders = new Headers(init.headers);
+               return jsonResponse({
+                    id: queuePublicId,
+                    status: 'queued',
+                    addedAt: '2026-11-12T10:00:00Z',
+                    queuePosition: 1,
+                    dynamicScheduleEntryId: null,
+                    allocatedPosition: null,
+                    song: {
+                         publicId: songPublicId,
+                         title: 'Queue Song',
+                         artists: [{ publicId: 'c'.repeat(32), displayName: 'Artist' }],
+                         album: null,
+                         durationMs: 180_000,
+                         audioFiles: [],
+                    },
+               }, 201);
+          },
+     });
+
+     const item = await client.request('queue.enqueue', {
+          body: { songPublicId },
+          idempotencyKey: 'queue-enqueue-test-1',
+     });
+     assert.equal(mutationHeaders.get('idempotency-key'), 'queue-enqueue-test-1');
+     assert.equal(item.id, queuePublicId);
+     assert.ok(item.addedAt instanceof Date);
+     assert.equal(item.song.title, 'Queue Song');
+     await assert.rejects(
+          // @ts-expect-error queue mutations require an idempotency key
+          client.request('queue.remove', { params: { queueId: queuePublicId } }),
+          TypeError,
+     );
+});
+
+test('maps song and queue cursor filters and validates playable audio metadata', async () => {
+     const saved = { refreshToken: 'refresh-token' };
+     const requestedUrls = [];
+     const client = createApiClient({
+          baseUrl: 'https://music.test',
+          logger,
+          tokens: {
+               getRefreshToken: () => saved.refreshToken,
+               setTokens: value => Object.assign(saved, value),
+          },
+          fetch: async url => {
+               if (url.endsWith('/auth/refresh')) return jsonResponse(tokens(1));
+               requestedUrls.push(url);
+               if (url.includes('/songs?')) {
+                    return jsonResponse({
+                         items: [
+                              {
+                                   publicId: 'd'.repeat(32),
+                                   title: 'Search Song',
+                                   artists: [],
+                                   album: { publicId: 'e'.repeat(32), title: 'Album' },
+                                   durationMs: 120_000,
+                                   audioFiles: [
+                                        {
+                                             format: 'mp3',
+                                             bitrateKbps: 320,
+                                             sampleRateHz: 44_100,
+                                             channels: 2,
+                                             durationMs: 120_000,
+                                             fileSizeBytes: 4_800_000,
+                                             isPrimary: true,
+                                             url: 'https://audio.test/song.mp3',
+                                        },
+                                   ],
+                              },
+                         ],
+                         nextCursor: 'opaque-song-cursor',
+                    });
+               }
+               return jsonResponse({ items: [], nextCursor: null });
+          },
+     });
+
+     const songs = await client.request('songs.search', {
+          query: { q: 'search', cursor: 'opaque-song-cursor', limit: 20 },
+     });
+     await client.request('queue.list', {
+          query: { status: ['queued', 'playing'], cursor: 'opaque-queue-cursor' },
+     });
+     const songUrl = new URL(requestedUrls[0]);
+     assert.equal(songUrl.searchParams.get('q'), 'search');
+     assert.equal(songUrl.searchParams.get('cursor'), 'opaque-song-cursor');
+     assert.equal(songUrl.searchParams.get('limit'), '20');
+     const queueUrl = new URL(requestedUrls[1]);
+     assert.deepEqual(queueUrl.searchParams.getAll('status'), ['queued', 'playing']);
+     assert.equal(songs.items[0].audioFiles[0].url, 'https://audio.test/song.mp3');
+     assert.equal(songs.items[0].audioFiles[0].fileSizeBytes, 4_800_000);
+});
+
+test('requires a non-empty song search term', async () => {
+     const client = createApiClient({ baseUrl: 'https://music.test', logger });
+     await assert.rejects(client.request('songs.search'), TypeError);
+     await assert.rejects(client.request('songs.search', { query: { q: '   ' } }), TypeError);
+});

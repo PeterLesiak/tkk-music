@@ -13,7 +13,14 @@ export type AuditActionCode =
      | 'role.permission.revoke'
      | 'schedule.static.create'
      | 'schedule.static.update'
-     | 'schedule.static.delete';
+     | 'schedule.static.delete'
+     | 'queue.enqueue'
+     | 'queue.allocate'
+     | 'queue.start'
+     | 'queue.complete'
+     | 'queue.skip'
+     | 'queue.remove'
+     | 'queue.requeue';
 
 export type AuditActorCode = 'user' | 'system' | 'admin';
 

@@ -2,10 +2,11 @@
   "name": "@tkk-music/backend",
   "scripts": {
     "build": "npx tsc",
+    "test": "pnpm build && node --test test/*.test.mjs",
     "start": "node dist",
     "lint": "npx eslint",
     "dev:build": "tsgo --watch",
-    "dev": "node --watch .",
+    "dev": "tsx watch src/main.ts",
     "migrate": "tsx ./scripts/migrate"
   },
   "type": "module",
@@ -22,9 +23,10 @@
   "main": "./dist/main.js",
   "exports": "./dist/main.js",
   "dependencies": {
+    "@tkk-music/api-client": "workspace:*",
     "dotenv": "^18.0.5",
     "express": "^5.2.1",
     "mariadb": "^3.5.4",
-    "@tkk-music/api-client": "workspace:*"
+    "redis": "^6.3.1"
   }
 }

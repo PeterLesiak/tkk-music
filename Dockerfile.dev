@@ -1,0 +1,17 @@
+FROM node:26-bookworm-slim
+
+WORKDIR /workspace
+
+RUN npm install --global pnpm@12.15.0
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/api/package.json packages/api/package.json
+COPY packages/backend/package.json packages/backend/package.json
+
+RUN pnpm install --filter @tkk-music/backend... --frozen-lockfile
+
+COPY packages/api packages/api
+COPY packages/backend packages/backend
+
+WORKDIR /workspace/packages/backend
+CMD ["pnpm", "dev"]
