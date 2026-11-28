@@ -48,6 +48,29 @@ startVotingWorker();
 
 const app = express();
 
+// Cross-origin deployments can allow the mobile web app using comma-separated exact origins.
+const allowedOrigins = new Set(
+  (process.env['CORS_ALLOWED_ORIGINS'] ?? '')
+    .split(',')
+    .map(origin => origin.trim())
+    .filter(Boolean),
+);
+
+app.use((request, response, next) => {
+  const origin = request.get('origin');
+  if (origin && allowedOrigins.has(origin)) {
+    response.setHeader('Access-Control-Allow-Origin', origin);
+    response.vary('Origin');
+    response.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    response.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Idempotency-Key');
+  }
+  if (request.method === 'OPTIONS') {
+    response.sendStatus(204);
+    return;
+  }
+  next();
+});
+
 app.use(express.json());
 app.use(router);
 

@@ -26,7 +26,11 @@ const lookupId = async (
 };
 
 const jsonOrNull = (value: unknown): string | null =>
-  value === undefined ? null : JSON.stringify(value);
+  value === undefined
+    ? null
+    : JSON.stringify(value, (_key, item: unknown) =>
+        typeof item === 'bigint' ? item.toString() : item,
+      ) ?? null;
 
 export const writeAuditLog = async (
   entry: AuditEntryInput,
